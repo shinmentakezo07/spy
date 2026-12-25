@@ -155,7 +155,7 @@ docker run -d --name sybil-proxy -p 8787:8787 \
 
 ### Railway
 
-The repo includes `Dockerfile` and `railway.toml` (Dockerfile builder + `/health` healthcheck).
+The repo includes `Dockerfile` and `railway.toml` (Dockerfile builder + `/health` healthcheck). See [`railway.md`](railway.md) for the full deployment runbook, current deployment IDs/URLs, and the steps to add new `spyN` services.
 
 1. Push the repo to GitHub, then in Railway: **New Project → Deploy from GitHub repo**.
 2. **Variables** (Railway → service → Variables):
