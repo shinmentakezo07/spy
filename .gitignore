@@ -1,0 +1,4 @@
+node_modules/
+.env
+.sybil-cookie
+*.log
