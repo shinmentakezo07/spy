@@ -140,6 +140,38 @@ OpenAI requests are forwarded as-is (tools, `tool_choice`, `temperature`, `max_t
 
 CORS is permissive (`*`) so browser-based OpenAI clients can call it directly.
 
+## Deploy (Docker / Railway)
+
+Docker image: Node 22 Alpine, production deps only, binds `0.0.0.0`, healthcheck on `/health`, accounts stored in `/data/acc.json`.
+
+```bash
+docker build -t sybil-proxy .
+docker run -d --name sybil-proxy -p 8787:8787 \
+  -e PROXY_API_KEY=change-me \
+  -e SYBIL_COOKIE='__Host-sybilx-session=PASTE_VALUE' \
+  -v sybil-data:/data \
+  sybil-proxy
+```
+
+### Railway
+
+The repo includes `Dockerfile` and `railway.toml` (Dockerfile builder + `/health` healthcheck).
+
+1. Push the repo to GitHub, then in Railway: **New Project → Deploy from GitHub repo**.
+2. **Variables** (Railway → service → Variables):
+   - `PROXY_API_KEY` — recommended; clients send it as `Authorization: Bearer <key>` or `x-api-key`, and you enter it in the UI key field.
+   - One of:
+     - `SYBIL_COOKIE="__Host-sybilx-session=..."` — simplest; seeds an account into `acc.json` on every boot.
+     - Or attach a **Volume** mounted at `/data` (default `ACCOUNTS_FILE=/data/acc.json` in the image) and add/manage accounts in the UI; persists across redeploys. Combine with `SYBIL_COOKIE` if you want a seed account on a fresh volume.
+   - Optional: `SYBIL_MODEL`. `PORT` is injected by Railway; `HOST=0.0.0.0` is set in the image.
+3. **Settings → Networking → Generate Domain** (healthcheck path `/health` is in `railway.toml`).
+4. Open the domain: `/` = dashboard, `/accounts` = add/manage accounts + rotation quota. Enter `PROXY_API_KEY` in the key field.
+5. Point clients at the Railway domain:
+   - OpenAI clients: `OPENAI_BASE_URL=https://<your-domain>/v1`, `OPENAI_API_KEY=<PROXY_API_KEY>`
+   - Claude Code: `ANTHROPIC_BASE_URL=https://<your-domain>`, `ANTHROPIC_AUTH_TOKEN=<PROXY_API_KEY>`
+
+Without a volume, accounts added via the UI are lost on redeploy/restart (`SYBIL_COOKIE` re-seeds one account on boot). `.dockerignore` excludes `.env`, `acc.json` and `.sybil-cookie` from the image.
+
 ## Notes / limits
 
 - Usage is billed/rate-limited per **Sybil account** in `acc.json`; when an account's cookie expires, mark it or paste a fresh cookie via **Validate**/PATCH `{cookie}` (or delete + re-add) on `/accounts`.
