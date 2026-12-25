@@ -17,6 +17,11 @@ async function startMockSybil({
   expectedToken = null,
   validCookies = ['session=good'],
   limitedCookies = [],
+  retryableLimitedCookies = [],
+  streamErrorCookies = [],
+  midStreamErrorCookies = [],
+  truncateCookies = [],
+  omitDoneCookies = [],
 } = {}) {
   const stats = {
     sessionCalls: 0,
@@ -49,8 +54,9 @@ async function startMockSybil({
         return;
       }
       const limited = limitedCookies.some((item) => cookie.includes(item));
+      const retryLimited = retryableLimitedCookies.some((item) => cookie.includes(item));
       tokenCounter += 1;
-      const token = `${limited ? 'limited' : 'tok'}-${tokenCounter}`;
+      const token = `${limited ? 'limited' : retryLimited ? 'slow' : 'tok'}-${tokenCounter}`;
       stats.tokens.push(token);
       stats.tokenCookies[token] = cookie;
       const port = server.address().port;
@@ -78,7 +84,7 @@ async function startMockSybil({
       stats.hubAuthorizations.push(auth);
       const authorized = expectedToken
         ? auth === `Bearer ${expectedToken}`
-        : /^Bearer (tok|limited)-\d+$/.test(auth);
+        : /^Bearer (tok|limited|slow)-\d+$/.test(auth);
       if (!authorized) {
         res.writeHead(401, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: { message: 'Unauthorized', code: 'unauthorized' } }));
@@ -98,6 +104,11 @@ async function startMockSybil({
             },
           }),
         );
+        return;
+      }
+      if (/^Bearer slow-\d+$/.test(auth)) {
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' });
+        res.end(JSON.stringify({ error: { message: 'Slow down', code: 'rate_limit_exceeded' } }));
         return;
       }
       if (alwaysError) {
@@ -128,6 +139,20 @@ async function startMockSybil({
         return;
       }
 
+      const tokenCookie = stats.tokenCookies[auth.replace(/^Bearer /, '')] || '';
+      if (streamErrorCookies.some((item) => tokenCookie.includes(item))) {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-store',
+          'x-request-id': 'req_stream_err',
+        });
+        res.end('data: {"error":{"message":"Stream exploded","code":"upstream_error"}}\n\n');
+        return;
+      }
+      const midStreamError = midStreamErrorCookies.some((item) => tokenCookie.includes(item));
+      const truncateStream = truncateCookies.some((item) => tokenCookie.includes(item));
+      const omitDone = omitDoneCookies.some((item) => tokenCookie.includes(item));
+
       res.writeHead(200, {
         'content-type': 'text/event-stream',
         'cache-control': 'no-store',
@@ -146,10 +171,22 @@ async function startMockSybil({
       });
 
       emit(choice({ role: 'assistant', content: '' }));
+      if (midStreamError) {
+        emit(choice({ content: 'Partial' }));
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        res.write('data: {"error":{"message":"Mid-stream failure","code":"rate_limit_exceeded"}}\n\n');
+        res.end();
+        return;
+      }
       emit(choice({ reasoning_content: 'Think ' }));
       emit(choice({ reasoning_content: 'hard.' }));
       emit(choice({ content: 'Hello' }));
       emit(choice({ content: ' world' }));
+      if (truncateStream) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        res.destroy();
+        return;
+      }
       const tools = Array.isArray(body.tools) ? body.tools : [];
       if (tools.length) {
         const toolName = tools[0]?.function?.name || 'demo';
@@ -176,7 +213,7 @@ async function startMockSybil({
           prompt_tokens_details: { cached_tokens: 4 },
         },
       });
-      res.end('data: [DONE]\n\n');
+      res.end(omitDone ? '' : 'data: [DONE]\n\n');
       return;
     }
 
@@ -346,6 +383,7 @@ test('Anthropic messages stream translates to Messages SSE with tool_use', async
   assert.equal(events[0].event, 'message_start');
   assert.equal(events[0].data.message.role, 'assistant');
   assert.equal(events[0].data.message.model, 'claude-sonnet-4-5-20250929');
+  assert.ok(events[0].data.message.usage.input_tokens > 0);
   assert.equal(events[events.length - 1].event, 'message_stop');
 
   const starts = byName('content_block_start').map((e) => e.data);
@@ -1242,6 +1280,190 @@ test('accounts API adds, lists, disables, validates and deletes accounts in acc.
   const page = await fetch(`${proxy.baseUrl}/accounts`);
   assert.equal(page.status, 200);
   assert.match(await page.text(), /Add account/);
+});
+
+test('retryable 429 fails over to the next account without in-client retries', async (t) => {
+  const mock = await startMockSybil({
+    validCookies: ['session=slowA', 'session=accB'],
+    retryableLimitedCookies: ['session=slowA'],
+  });
+  const proxy = await startProxy({
+    mockUrl: mock.baseUrl,
+    accounts: [
+      { label: 'A', cookie: 'session=slowA' },
+      { label: 'B', cookie: 'session=accB' },
+    ],
+    deps: { getCookie: async () => '' },
+  });
+  t.after(async () => {
+    await proxy.close();
+    await mock.close();
+  });
+
+  const res = await cheapRequest(proxy);
+  assert.equal(res.res.status, 200);
+  assert.equal(res.json.choices[0].message.content, 'Hello world');
+  assert.equal(mock.stats.sessionCalls, 2);
+  assert.equal(mock.stats.hubCalls, 2);
+  assert.deepEqual(mock.stats.sessionCookies, ['session=slowA', 'session=accB']);
+  assert.deepEqual(mock.stats.hubAuthorizations, ['Bearer slow-1', 'Bearer tok-2']);
+
+  const dash = await (await fetch(`${proxy.baseUrl}/dashboard/api`)).json();
+  const byLabel = Object.fromEntries(dash.accounts.map((a) => [a.label, a]));
+  assert.equal(byLabel.A.status, 'cooldown');
+  assert.equal(byLabel.A.errors, 1);
+  assert.equal(byLabel.B.requests, 1);
+});
+
+test('immediate in-stream error fails over to the next account', async (t) => {
+  const mock = await startMockSybil({
+    validCookies: ['session=streamErr', 'session=accB'],
+    streamErrorCookies: ['session=streamErr'],
+  });
+  const proxy = await startProxy({
+    mockUrl: mock.baseUrl,
+    accounts: [
+      { label: 'A', cookie: 'session=streamErr' },
+      { label: 'B', cookie: 'session=accB' },
+    ],
+    deps: { getCookie: async () => '' },
+  });
+  t.after(async () => {
+    await proxy.close();
+    await mock.close();
+  });
+
+  const res = await postJson(`${proxy.baseUrl}/v1/chat/completions`, {
+    messages: [{ role: 'user', content: 'hi' }],
+    stream: true,
+  });
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.match(text, /"content":"Hello"/);
+  assert.equal(mock.stats.sessionCalls, 2);
+  assert.equal(mock.stats.hubCalls, 2);
+  assert.deepEqual(mock.stats.sessionCookies, ['session=streamErr', 'session=accB']);
+
+  const dash = await (await fetch(`${proxy.baseUrl}/dashboard/api`)).json();
+  const byLabel = Object.fromEntries(dash.accounts.map((a) => [a.label, a]));
+  assert.equal(byLabel.A.errors, 1);
+  assert.equal(byLabel.B.requests, 1);
+  assert.equal(byLabel.B.active, true);
+});
+
+test('mid-stream error is recorded against the serving account', async (t) => {
+  const mock = await startMockSybil({
+    validCookies: ['session=mid'],
+    midStreamErrorCookies: ['session=mid'],
+  });
+  const proxy = await startProxy({
+    mockUrl: mock.baseUrl,
+    accounts: [{ label: 'M', cookie: 'session=mid' }],
+    deps: { getCookie: async () => '' },
+  });
+  t.after(async () => {
+    await proxy.close();
+    await mock.close();
+  });
+
+  const res = await postJson(`${proxy.baseUrl}/v1/chat/completions`, {
+    messages: [{ role: 'user', content: 'hi' }],
+    stream: true,
+  });
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.match(text, /"content":"Partial"/);
+  assert.match(text, /"error":\{"message":"Mid-stream failure"/);
+  assert.ok(text.endsWith('data: [DONE]\n\n'));
+  assert.equal(text.split('data: [DONE]').length - 1, 1);
+
+  const dash = await (await fetch(`${proxy.baseUrl}/dashboard/api`)).json();
+  const account = dash.accounts.find((a) => a.label === 'M');
+  assert.equal(account.errors, 1);
+  assert.equal(account.status, 'cooldown');
+  assert.equal(dash.recent[0].ok, false);
+  assert.equal(dash.recent[0].status, 429);
+  assert.equal(dash.recent[0].code, 'rate_limit_exceeded');
+});
+
+test('truncated upstream emits an OpenAI error chunk and [DONE]', async (t) => {
+  const mock = await startMockSybil({
+    validCookies: ['session=trunc'],
+    truncateCookies: ['session=trunc'],
+  });
+  const proxy = await startProxy({
+    mockUrl: mock.baseUrl,
+    accounts: [{ label: 'T', cookie: 'session=trunc' }],
+    deps: { getCookie: async () => '' },
+  });
+  t.after(async () => {
+    await proxy.close();
+    await mock.close();
+  });
+
+  const res = await postJson(`${proxy.baseUrl}/v1/chat/completions`, {
+    messages: [{ role: 'user', content: 'hi' }],
+    stream: true,
+  });
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.match(text, /"content":"Hello"/);
+  const errorLines = text
+    .split('\n')
+    .filter((line) => line.startsWith('data: ') && line.includes('"error"'));
+  assert.equal(errorLines.length, 1);
+  const payload = JSON.parse(errorLines[0].slice('data: '.length));
+  assert.equal(payload.error.type, 'server_error');
+  assert.equal(payload.error.code, 'upstream_stream_error');
+  assert.ok(text.endsWith('data: [DONE]\n\n'));
+  assert.equal(text.split('data: [DONE]').length - 1, 1);
+});
+
+test('upstream stream without [DONE] still gets the sentinel', async (t) => {
+  const mock = await startMockSybil({
+    validCookies: ['session=omit'],
+    omitDoneCookies: ['session=omit'],
+  });
+  const proxy = await startProxy({
+    mockUrl: mock.baseUrl,
+    accounts: [{ label: 'O', cookie: 'session=omit' }],
+    deps: { getCookie: async () => '' },
+  });
+  t.after(async () => {
+    await proxy.close();
+    await mock.close();
+  });
+
+  const res = await postJson(`${proxy.baseUrl}/v1/chat/completions`, {
+    messages: [{ role: 'user', content: 'hi' }],
+    stream: true,
+  });
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.match(text, /"content":"Hello"/);
+  assert.ok(text.endsWith('data: [DONE]\n\n'));
+  assert.equal(text.split('data: [DONE]').length - 1, 1);
+  assert.ok(!text.includes('"error"'));
+});
+
+test('concurrent account additions are all persisted', async (t) => {
+  const mock = await startMockSybil({ validCookies: ['session=c1', 'session=c2'] });
+  const proxy = await startProxy({ mockUrl: mock.baseUrl, deps: { getCookie: async () => '' } });
+  t.after(async () => {
+    await proxy.close();
+    await mock.close();
+  });
+
+  const [a, b] = await Promise.all([
+    postJson(`${proxy.baseUrl}/accounts/api`, { label: 'one', cookie: 'session=c1' }),
+    postJson(`${proxy.baseUrl}/accounts/api`, { label: 'two', cookie: 'session=c2' }),
+  ]);
+  assert.equal(a.status, 201);
+  assert.equal(b.status, 201);
+  const file = JSON.parse(await fs.readFile(proxy.accountsFile, 'utf8'));
+  assert.deepEqual(file.accounts.map((acc) => acc.label).sort(), ['one', 'two']);
+  const list = await (await fetch(`${proxy.baseUrl}/accounts/api`)).json();
+  assert.equal(list.accounts.length, 2);
 });
 
 test('legacy cookie seeds acc.json and later runs use acc.json only', async (t) => {

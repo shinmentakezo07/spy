@@ -10,7 +10,7 @@ It reproduces the flow captured in `sybil.com.har`:
 
 1. `POST https://sybil.com/api/inference/session` (authenticated by an account cookie) returns a short-lived bearer token (30s) and the hub endpoint.
 2. The proxy posts the chat request to `https://api.hub.sybil.com/hub/chat/completions` with `Authorization: Bearer <token>` and `X-Session-ID: <uuid>`, and receives an OpenAI-style SSE stream (including `reasoning_content` and tool calls).
-3. Tokens are cached/refreshed per account; a hub `401` triggers one token refresh + retry, `429`/`503` retry up to twice honoring `Retry-After`.
+3. Tokens are cached/refreshed per account; a hub `401` triggers one token refresh + retry. In the account pool `429`/`503` fail over to the next account immediately; in-client rate-limit retries (up to twice, honoring `Retry-After`) only run on the last candidate (or a single injected client).
 4. Multiple accounts in `acc.json` are used in **sticky rotation**: each account serves `requestsPerAccount` consecutive requests (default **9**), then the next usable account takes over. The quota is editable in the UI (`Rotation` card) or via `PATCH /accounts/api/settings` and applies immediately — no restart; external edits to `acc.json` are hot-reloaded too. Invalid/expired accounts are marked `invalid` and skipped; 402/403/429 accounts go into `cooldown` (until `resets_at` / `Retry-After`) and the request fails over to the next account (which becomes active).
 
 ## Setup
@@ -76,7 +76,7 @@ claude
 
 `ANTHROPIC_API_KEY=sk-local` also works (the proxy accepts `x-api-key` or `Authorization: Bearer`).
 Claude Code sends Anthropic model names like `claude-sonnet-4-5-...`; the proxy maps those to `SYBIL_MODEL`.
-`/v1/messages` supports streaming + non-streaming, tool use (`tool_use` / `tool_result`), thinking blocks (mapped from `reasoning_content`), and `/v1/messages/count_tokens` (rough estimate).
+`/v1/messages` supports streaming + non-streaming, tool use (`tool_use` / `tool_result`), thinking blocks (mapped from `reasoning_content`), and `/v1/messages/count_tokens` (rough estimate; text by characters, images/documents by fixed cost, base64 data ignored).
 
 ### 3. Use with any OpenAI-compatible client
 
@@ -116,7 +116,7 @@ OpenAI requests are forwarded as-is (tools, `tool_choice`, `temperature`, `max_t
 | `SYBIL_BASE_URL` | `https://sybil.com` | Session endpoint origin (override for mocks/tests) |
 | `SYBIL_SESSION_ID` | random per request | Fixed `X-Session-ID`; clients can also send `x-session-id` |
 | `PROXY_API_KEY` | unset | If set, require `Authorization: Bearer` or `x-api-key` on `/v1/*` and `/accounts/api` |
-| `MAX_BODY_BYTES` | `41943040` | Fastify body limit (40 MiB; Sybil's request cap is 32 MiB) |
+| `MAX_BODY_BYTES` | `33554432` | Fastify body limit (32 MiB; matches Sybil's request cap) |
 | `LOG_LEVEL` | `info` | Fastify/pino log level (`silent` disables logs) |
 
 ## Endpoints

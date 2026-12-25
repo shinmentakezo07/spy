@@ -303,3 +303,88 @@ test('estimateInputTokens is positive and scales with input', () => {
   assert.ok(small > 0);
   assert.ok(large > small);
 });
+
+test('estimateInputTokens ignores base64 image/document payloads', () => {
+  const textOnly = estimateInputTokens({
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+  });
+  const hugeImage = estimateInputTokens({
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'hello' },
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(400000) } },
+        ],
+      },
+    ],
+  });
+  assert.ok(hugeImage > textOnly);
+  assert.ok(hugeImage < 2000);
+
+  const hugeDocument = estimateInputTokens({
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'B'.repeat(400000) } },
+        ],
+      },
+    ],
+  });
+  assert.ok(hugeDocument < 2000);
+});
+
+test('anthropicToOpenAI forwards tool_result errors, documents and disable_parallel_tool_use', () => {
+  const out = anthropicToOpenAI(
+    {
+      model: 'claude-sonnet-4-5',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 't1', is_error: true, content: 'boom' },
+            { type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'doc body' } },
+            {
+              type: 'document',
+              title: 'spec.pdf',
+              source: { type: 'base64', media_type: 'application/pdf', data: 'AAAA' },
+            },
+          ],
+        },
+      ],
+      tools: [{ name: 't', input_schema: { type: 'object' } }],
+      tool_choice: { type: 'auto', disable_parallel_tool_use: true },
+    },
+    { resolveModel: () => 'sybil/default' },
+  );
+
+  assert.deepEqual(out.messages[0], { role: 'tool', tool_call_id: 't1', content: '[tool_error]\nboom' });
+  assert.deepEqual(out.messages[1], {
+    role: 'user',
+    content: 'doc body\n[document omitted: spec.pdf (application/pdf)]',
+  });
+  assert.equal(out.parallel_tool_calls, false);
+});
+
+test('openAIToAnthropicMessage maps content_filter to refusal', () => {
+  const msg = openAIToAnthropicMessage({
+    choices: [{ index: 0, message: { role: 'assistant', content: 'partial' }, finish_reason: 'content_filter' }],
+  });
+  assert.equal(msg.stop_reason, 'refusal');
+});
+
+test('translateOpenAIToAnthropicStream seeds message_start usage from the estimate until usage arrives', async () => {
+  const data = [chunk({ content: 'Hi' }), usageChunk, '[DONE]'];
+  const events = [];
+  await translateOpenAIToAnthropicStream(
+    data,
+    async (event, payload) => events.push([event, payload]),
+    { estimatedInputTokens: 123 },
+  );
+  const start = events.find(([event]) => event === 'message_start')[1];
+  assert.equal(start.message.usage.input_tokens, 123);
+  const delta = events.find(([event]) => event === 'message_delta')[1];
+  assert.equal(delta.usage.input_tokens, 6);
+  assert.equal(delta.usage.output_tokens, 5);
+});

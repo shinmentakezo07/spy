@@ -7,7 +7,7 @@ import { ACCOUNTS_PAGE } from './lib/accounts-ui.js';
 import { DASHBOARD_PAGE } from './lib/dashboard-ui.js';
 import { createCookieProvider, createModelResolver, loadConfig } from './lib/config.js';
 import { ProxyError, isAbortError } from './lib/errors.js';
-import { parseSSE, writeSSEEvent } from './lib/sse.js';
+import { parseSSE, writeSSEData, writeSSEEvent } from './lib/sse.js';
 import { SybilClient } from './lib/sybil.js';
 import {
   aggregateOpenAIStream,
@@ -122,19 +122,72 @@ function waitForDrain(res) {
   });
 }
 
-async function pipeWebStream(webBody, res, signal) {
+/**
+ * Pipes an OpenAI SSE stream through verbatim while tracking whether the upstream sent `[DONE]`
+ * or an error event. A mid-stream upstream failure emits an OpenAI-shaped error chunk, and a
+ * stream that ends without `[DONE]` always gets the sentinel so clients are not left hanging.
+ */
+async function pipeOpenAIStream(webBody, res, signal) {
   const reader = webBody.getReader();
+  const decoder = new TextDecoder();
+  let pending = '';
+  let sawDone = false;
+  let sawError = false;
+  let cleanEof = false;
+
+  const scanLine = (rawLine) => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (!line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (payload === '[DONE]') {
+      sawDone = true;
+      return;
+    }
+    if (payload.includes('"error"')) {
+      try {
+        if (JSON.parse(payload)?.error) sawError = true;
+      } catch {
+        // partial or non-JSON payload
+      }
+    }
+  };
+
+  const scan = (text) => {
+    pending += text;
+    let nl;
+    while ((nl = pending.indexOf('\n')) >= 0) {
+      scanLine(pending.slice(0, nl));
+      pending = pending.slice(nl + 1);
+    }
+    if (pending.length > 64 * 1024) pending = pending.slice(-1024);
+  };
+
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        cleanEof = true;
+        break;
+      }
       if (res.destroyed || res.writableEnded) break;
+      scan(decoder.decode(value, { stream: true }));
       if (!res.write(value)) await waitForDrain(res);
     }
-  } catch {
-    // Client went away or upstream broke mid-stream; just close the response.
+  } catch (err) {
+    if (!signal?.aborted && !res.destroyed && !res.writableEnded && !sawError) {
+      const status = err instanceof ProxyError ? err.status : 502;
+      await writeSSEData(res, {
+        error: {
+          message: err?.message || 'Upstream stream failed.',
+          type: openAIErrorType(status),
+          param: null,
+          code: err?.code || 'upstream_stream_error',
+        },
+      });
+      sawError = true;
+    }
   } finally {
-    if (signal?.aborted) {
+    if (signal?.aborted || !cleanEof) {
       try {
         await reader.cancel();
       } catch {
@@ -146,7 +199,16 @@ async function pipeWebStream(webBody, res, signal) {
     } catch {
       // ignore
     }
-    if (!res.writableEnded) res.end();
+    if (!res.writableEnded && !res.destroyed) {
+      if (!signal?.aborted) {
+        if (pending) {
+          scanLine(pending);
+          pending = '';
+        }
+        if (!sawDone) await writeSSEData(res, '[DONE]');
+      }
+      res.end();
+    }
   }
 }
 
@@ -307,7 +369,7 @@ export function buildApp(config, deps = {}) {
       }
       reply.hijack();
       reply.raw.writeHead(200, headers);
-      await pipeWebStream(upstream.body, reply.raw, signal);
+      await pipeOpenAIStream(upstream.body, reply.raw, signal);
       return reply;
     }
 
@@ -326,6 +388,7 @@ export function buildApp(config, deps = {}) {
     const requestedModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : config.model;
     const wantStream = body.stream === true;
     const upstreamBody = anthropicToOpenAI({ ...body, model: requestedModel }, { resolveModel });
+    const estimatedInputTokens = estimateInputTokens(body);
 
     const signal = createAbortSignal(req, reply);
     const upstream = await client.streamChat(upstreamBody, {
@@ -339,7 +402,10 @@ export function buildApp(config, deps = {}) {
       res.writeHead(200, SSE_HEADERS);
       const send = (event, data) => writeSSEEvent(res, event, data);
       try {
-        await translateOpenAIToAnthropicStream(parseSSE(upstream.body, signal), send, { requestedModel });
+        await translateOpenAIToAnthropicStream(parseSSE(upstream.body, signal), send, {
+          requestedModel,
+          estimatedInputTokens,
+        });
       } catch (err) {
         if (!res.destroyed && !res.writableEnded && !isAbortError(err, signal)) {
           const status = err instanceof ProxyError ? err.status : 500;
@@ -358,7 +424,7 @@ export function buildApp(config, deps = {}) {
     }
 
     const aggregated = await aggregateOpenAIStream(parseSSE(upstream.body, signal));
-    return reply.send(openAIToAnthropicMessage(aggregated, { requestedModel }));
+    return reply.send(openAIToAnthropicMessage(aggregated, { requestedModel, estimatedInputTokens }));
   });
 
   app.post('/v1/messages/count_tokens', { preHandler: async (req) => requireAuth(req) }, async (req) => {
