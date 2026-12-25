@@ -2,6 +2,9 @@ import Fastify from 'fastify';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
+import { AccountPool } from './lib/accounts.js';
+import { ACCOUNTS_PAGE } from './lib/accounts-ui.js';
+import { DASHBOARD_PAGE } from './lib/dashboard-ui.js';
 import { createCookieProvider, createModelResolver, loadConfig } from './lib/config.js';
 import { ProxyError, isAbortError } from './lib/errors.js';
 import { parseSSE, writeSSEEvent } from './lib/sse.js';
@@ -155,7 +158,7 @@ export function buildApp(config, deps = {}) {
 
   const getCookie = deps.getCookie || createCookieProvider(config, { readFile });
   const resolveModel = createModelResolver(config);
-  const client =
+  const legacyClient =
     deps.client ||
     new SybilClient({
       baseUrl: config.sybilBaseUrl,
@@ -165,6 +168,30 @@ export function buildApp(config, deps = {}) {
       staticToken: config.sybilToken || '',
       staticEndpoint: config.sybilEndpoint || undefined,
     });
+  const makeClient = (cookieFn) =>
+    new SybilClient({
+      baseUrl: config.sybilBaseUrl,
+      getCookie: cookieFn,
+      userAgent: config.userAgent,
+      fetchImpl: deps.fetchImpl,
+    });
+  const pool =
+    deps.pool ||
+    (deps.client
+      ? null
+      : new AccountPool({
+          filePath: config.accountsFile,
+          legacyClient,
+          legacyCookieProvider: getCookie,
+          createClient: ({ getCookie: cookieFn }) => makeClient(cookieFn),
+          validateCookie: async (cookie) => makeClient(async () => cookie).getGrant(true),
+          log: app.log,
+        }));
+  const client = pool || legacyClient;
+  const requirePool = () => {
+    if (!pool) throw new ProxyError('Accounts API is unavailable with an injected client.', 501, 'not_supported');
+    return pool;
+  };
   const startedAt = Math.floor(Date.now() / 1000);
 
   app.addHook('onRequest', async (req, reply) => {
@@ -181,11 +208,62 @@ export function buildApp(config, deps = {}) {
     }
   }
 
-  app.get('/', async () => ({
-    name: 'sybil-proxy',
-    model: config.model,
-    endpoints: ['/health', '/v1/models', '/v1/chat/completions', '/v1/messages', '/v1/messages/count_tokens'],
-  }));
+  app.get('/', async (req, reply) => reply.type('text/html; charset=utf-8').send(DASHBOARD_PAGE));
+  app.get('/dashboard', async (req, reply) => reply.type('text/html; charset=utf-8').send(DASHBOARD_PAGE));
+
+  app.get('/dashboard/api', { preHandler: async (req) => requireAuth(req) }, async () => {
+    const poolInstance = requirePool();
+    const accounts = await poolInstance.listAccounts();
+    const settings = poolInstance.getRotationState();
+    return {
+      ok: true,
+      model: config.model,
+      models: config.models,
+      uptimeSeconds: Math.floor(Date.now() / 1000) - startedAt,
+      settings,
+      accounts: accounts.map((acc) => ({ ...acc, active: acc.id === settings.activeAccountId })),
+      recent: poolInstance.getRecentRequests(),
+    };
+  });
+
+  app.get('/accounts', async (req, reply) => reply.type('text/html; charset=utf-8').send(ACCOUNTS_PAGE));
+
+  app.get('/accounts/api', { preHandler: async (req) => requireAuth(req) }, async () => {
+    const poolInstance = requirePool();
+    const accounts = await poolInstance.listAccounts();
+    return { accounts, settings: poolInstance.getRotationState() };
+  });
+
+  app.patch('/accounts/api/settings', { preHandler: async (req) => requireAuth(req) }, async (req) => {
+    const poolInstance = requirePool();
+    const settings = await poolInstance.updateSettings(req.body || {});
+    return { settings };
+  });
+
+  app.post('/accounts/api', { preHandler: async (req) => requireAuth(req) }, async (req, reply) => {
+    const body = req.body || {};
+    const account = await requirePool().addAccount({
+      label: body.label,
+      cookie: body.cookie,
+      validate: body.validate !== false,
+    });
+    return reply.code(201).send({ account });
+  });
+
+  app.patch('/accounts/api/:id', { preHandler: async (req) => requireAuth(req) }, async (req) => {
+    const body = req.body || {};
+    const account = await requirePool().updateAccount(req.params.id, body);
+    return { account };
+  });
+
+  app.delete('/accounts/api/:id', { preHandler: async (req) => requireAuth(req) }, async (req) => {
+    return requirePool().removeAccount(req.params.id);
+  });
+
+  app.post('/accounts/api/:id/validate', { preHandler: async (req) => requireAuth(req) }, async (req) => {
+    const account = await requirePool().validateAccount(req.params.id);
+    return { account };
+  });
 
   app.get('/health', async () => ({ ok: true, model: config.model, models: config.models }));
 
@@ -309,6 +387,10 @@ export function buildApp(config, deps = {}) {
       req.log?.error({ err }, 'Unhandled request error');
       if (err?.message) message = err.message;
       code = err?.code;
+    }
+
+    if (err instanceof ProxyError && err.retryAfter && /^\d+$/.test(String(err.retryAfter))) {
+      reply.header('retry-after', String(err.retryAfter));
     }
 
     if (req.url?.startsWith('/v1/messages')) {

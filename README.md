@@ -1,52 +1,72 @@
 # sybil-proxy
 
-Fastify (Node) proxy that turns a logged-in **sybil.com** browser session into:
+Fastify (Node) proxy that turns one or more logged-in **sybil.com** browser sessions into:
 
 - an **OpenAI-compatible API** (`/v1/chat/completions`, `/v1/models`) — for any OpenAI SDK / CLI client;
-- an **Anthropic-compatible Messages API** (`/v1/messages`, `/v1/messages/count_tokens`) — for **Claude Code** and Anthropic SDK clients.
+- an **Anthropic-compatible Messages API** (`/v1/messages`, `/v1/messages/count_tokens`) — for **Claude Code** and Anthropic SDK clients;
+- a small **accounts web UI** at `/accounts` — add, validate, enable/disable and delete Sybil accounts stored in `acc.json`.
 
 It reproduces the flow captured in `sybil.com.har`:
 
-1. `POST https://sybil.com/api/inference/session` (authenticated by your sybil.com cookie) returns a short-lived bearer token (30s) and the hub endpoint.
+1. `POST https://sybil.com/api/inference/session` (authenticated by an account cookie) returns a short-lived bearer token (30s) and the hub endpoint.
 2. The proxy posts the chat request to `https://api.hub.sybil.com/hub/chat/completions` with `Authorization: Bearer <token>` and `X-Session-ID: <uuid>`, and receives an OpenAI-style SSE stream (including `reasoning_content` and tool calls).
-3. Tokens are cached/refreshed automatically; a hub `401` triggers one token refresh + retry, and `429`/`503` retry up to twice honoring `Retry-After`.
+3. Tokens are cached/refreshed per account; a hub `401` triggers one token refresh + retry, `429`/`503` retry up to twice honoring `Retry-After`.
+4. Multiple accounts in `acc.json` are used in **sticky rotation**: each account serves `requestsPerAccount` consecutive requests (default **9**), then the next usable account takes over. The quota is editable in the UI (`Rotation` card) or via `PATCH /accounts/api/settings` and applies immediately — no restart; external edits to `acc.json` are hot-reloaded too. Invalid/expired accounts are marked `invalid` and skipped; 402/403/429 accounts go into `cooldown` (until `resets_at` / `Retry-After`) and the request fails over to the next account (which becomes active).
 
 ## Setup
 
 ```bash
 cd /teamspace/studios/this_studio/syi1
 npm install
+npm start          # http://127.0.0.1:8787
 ```
 
-### 1. Get your sybil.com cookie
+### 1. Dashboard + accounts (web UI)
 
-The HAR export redacted the cookie, so you must supply it once from a signed-in browser:
+Open **http://127.0.0.1:8787/** for the live **dashboard**: proxy status/model/uptime, active account + `used/quota` progress, accounts table (status, requests, errors, last used, cooldown/last error), and the recent requests log (time, account used, result, duration). It auto-refreshes every 2s.
 
-1. Open `https://sybil.com/chat` in a browser where you are signed in.
-2. Open DevTools → **Network**, reload the page.
-3. Click any request to `sybil.com` (e.g. `/chat` or `/api/inference/session`).
-4. Under **Request Headers**, copy the full `cookie` value.
-5. Save it (recommended — the proxy re-reads this file on every token refresh, so updating it does not require a restart):
+Open **http://127.0.0.1:8787/accounts** to add/manage accounts and change rotation settings (or forward port 8787; set `HOST=0.0.0.0` in `.env` if your port mapper needs it).
+
+1. Click **sybil.com/chat**, sign in.
+2. DevTools → **Network** → click any request to `sybil.com` → Request Headers → copy the `cookie` value.
+3. Paste it into **Add account** (full Cookie header, `name=value`, or just the `__Host-sybilx-session` value), give it a label, submit.
+4. The proxy validates the cookie against sybil.com before saving it to `acc.json`.
+
+The same page lists each account with status (`ready` / `cooldown` / `invalid` / `disabled`), an `active` badge on the account currently serving requests, masked cookie preview, last error, and **Enable/Disable**, **Validate**, **Delete** buttons. The **Rotation** card sets **Requests per account** (default 9) and shows the active account + how many of its requests were used; saving applies immediately without a restart. If `PROXY_API_KEY` is set, enter it in the page's key field.
+
+CLI equivalents:
 
 ```bash
-echo 'PASTE_COOKIE_HEADER_HERE' > .sybil-cookie
+# add / validate (cookie can be full header, name=value, or bare session value)
+curl -s http://127.0.0.1:8787/accounts/api -H 'content-type: application/json' \
+  -d '{"label":"main","cookie":"__Host-sybilx-session=PASTE_VALUE"}'
+
+curl -s http://127.0.0.1:8787/accounts/api                       # list (cookies masked)
+curl -s -X PATCH http://127.0.0.1:8787/accounts/api/<id> \
+  -H 'content-type: application/json' -d '{"enabled":false}'      # or {"label":"..."} or {"cookie":"..."} to refresh
+curl -s -X POST http://127.0.0.1:8787/accounts/api/<id>/validate
+curl -s -X DELETE http://127.0.0.1:8787/accounts/api/<id>
+
+# rotation quota (requests per account before switching), applied immediately
+curl -s -X PATCH http://127.0.0.1:8787/accounts/api/settings \
+  -H 'content-type: application/json' -d '{"requestsPerAccount":9}'
 ```
 
-Or use an environment variable: `export SYBIL_COOKIE='PASTE_COOKIE_HEADER_HERE'`.
+`acc.json` (chmod 600, gitignored) stores the credentials:
 
-Alternatively you can pass a short-lived hub token with `SYBIL_TOKEN=<jwt>` (it expires in ~30s and cannot refresh itself; a cookie is required for continuous use, otherwise each token must be pasted fresh).
-
-### 2. Start the proxy
-
-```bash
-npm start
-# or: PORT=8787 SYBIL_MODEL=mrfakename/DeepSeek-V4.1-Flash-1017-abliterated npm start
+```json
+{
+  "version": 1,
+  "settings": { "requestsPerAccount": 9 },
+  "accounts": [
+    { "id": "acc_ab12cd34ef56", "label": "main", "cookie": "__Host-sybilx-session=...", "enabled": true, "addedAt": "..." }
+  ]
+}
 ```
 
-Defaults: `http://127.0.0.1:8787`, model `mrfakename/DeepSeek-V4.1-Flash-1017-abliterated`.
-Check it is alive: `curl http://127.0.0.1:8787/health`.
+You can edit `acc.json` directly while the proxy runs; it reloads when the file changes. If `acc.json` has no accounts, a legacy `SYBIL_COOKIE` / `.sybil-cookie` is imported into it once on startup.
 
-## Use with Claude Code
+### 2. Use with Claude Code
 
 ```bash
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
@@ -58,14 +78,12 @@ claude
 Claude Code sends Anthropic model names like `claude-sonnet-4-5-...`; the proxy maps those to `SYBIL_MODEL`.
 `/v1/messages` supports streaming + non-streaming, tool use (`tool_use` / `tool_result`), thinking blocks (mapped from `reasoning_content`), and `/v1/messages/count_tokens` (rough estimate).
 
-## Use with any OpenAI-compatible client
+### 3. Use with any OpenAI-compatible client
 
 ```bash
 export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
 export OPENAI_API_KEY=sk-local   # any value; must equal PROXY_API_KEY if you set one
 ```
-
-Test with curl:
 
 ```bash
 # streaming
@@ -87,17 +105,17 @@ OpenAI requests are forwarded as-is (tools, `tool_choice`, `temperature`, `max_t
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `HOST` | `127.0.0.1` | Bind address (`0.0.0.0` to expose beyond localhost) |
+| `HOST` | `127.0.0.1` | Bind address (`0.0.0.0` to expose to Studio port forwarding / LAN) |
 | `PORT` | `8787` | Listen port |
-| `SYBIL_COOKIE` | unset | Cookie header from a signed-in sybil.com session |
-| `SYBIL_COOKIE_FILE` | `./.sybil-cookie` | File read when `SYBIL_COOKIE` is unset |
-| `SYBIL_TOKEN` | unset | Manual hub bearer token (30s TTL). Used while unexpired; falls back to cookie grants when a cookie is available |
-| `SYBIL_ENDPOINT` | `https://api.hub.sybil.com/hub/chat/completions` | Hub endpoint used together with `SYBIL_TOKEN` |
+| `ACCOUNTS_FILE` | `./acc.json` | Where accounts are stored |
+| `SYBIL_COOKIE` | unset | Legacy single cookie; seeds `acc.json` when it has no accounts |
+| `SYBIL_COOKIE_FILE` | `./.sybil-cookie` | Legacy cookie file; same seeding behavior |
+| `SYBIL_TOKEN` / `SYBIL_ENDPOINT` | unset | Manual 30s hub JWT fallback used when `acc.json` is empty |
 | `SYBIL_MODEL` | `mrfakename/DeepSeek-V4.1-Flash-1017-abliterated` | Default upstream model |
 | `SYBIL_MODELS` | unset | Extra comma-separated model ids shown by `/v1/models` |
 | `SYBIL_BASE_URL` | `https://sybil.com` | Session endpoint origin (override for mocks/tests) |
 | `SYBIL_SESSION_ID` | random per request | Fixed `X-Session-ID`; clients can also send `x-session-id` |
-| `PROXY_API_KEY` | unset | If set, require `Authorization: Bearer` or `x-api-key` on `/v1/*` |
+| `PROXY_API_KEY` | unset | If set, require `Authorization: Bearer` or `x-api-key` on `/v1/*` and `/accounts/api` |
 | `MAX_BODY_BYTES` | `41943040` | Fastify body limit (40 MiB; Sybil's request cap is 32 MiB) |
 | `LOG_LEVEL` | `info` | Fastify/pino log level (`silent` disables logs) |
 
@@ -105,6 +123,15 @@ OpenAI requests are forwarded as-is (tools, `tool_choice`, `temperature`, `max_t
 
 | Method | Path | Description |
 | --- | --- | --- |
+| `GET` | `/`, `/dashboard` | Live dashboard UI (active account, usage, recent requests) |
+| `GET` | `/dashboard/api` | Dashboard data (JSON; auth if `PROXY_API_KEY` set) |
+| `GET` | `/accounts` | Web UI to add/manage accounts |
+| `GET` | `/accounts/api` | List accounts (cookies masked) + runtime status |
+| `POST` | `/accounts/api` | Add account `{label, cookie}` (validates cookie first) |
+| `PATCH` | `/accounts/api/settings` | Update rotation `{requestsPerAccount}` (hot-applied, saved to `acc.json`) |
+| `PATCH` | `/accounts/api/:id` | Update `{label?, enabled?, cookie?}` |
+| `DELETE` | `/accounts/api/:id` | Remove account |
+| `POST` | `/accounts/api/:id/validate` | Re-check the account cookie |
 | `GET` | `/health` | Liveness + configured models (no auth) |
 | `GET` | `/v1/models` | OpenAI model list |
 | `POST` | `/v1/chat/completions` | OpenAI Chat Completions (stream + non-stream) |
@@ -115,12 +142,14 @@ CORS is permissive (`*`) so browser-based OpenAI clients can call it directly.
 
 ## Notes / limits
 
-- Usage is billed/rate-limited against **your sybil.com account**; the cookie expires eventually — when you see `401 signed_out` (or "Sybil session expired"), refresh `.sybil-cookie`.
+- Usage is billed/rate-limited per **Sybil account** in `acc.json`; when an account's cookie expires, mark it or paste a fresh cookie via **Validate**/PATCH `{cookie}` (or delete + re-add) on `/accounts`.
+- Rotation quota: default 9 consecutive requests per account. Change it live in the UI or `PATCH /accounts/api/settings`; edits to `acc.json` are reloaded on the next request. If the active account fails and the request fails over, the failover account becomes active.
+- If every account is cooling down, requests return `429 all_accounts_rate_limited` with `Retry-After`; if none are enabled/valid, `503 no_usable_accounts`.
 - Sybil's request cap is 32 MiB per request.
 - `reasoning_content` from the upstream stream is passed through on the OpenAI endpoint and converted to thinking blocks on the Anthropic endpoint.
 - Claude Code's `thinking` config, cache-control markers, and beta headers are accepted and ignored. Prompt caching is whatever Sybil's hub does automatically (cached tokens are reflected in `usage` / `cache_read_input_tokens`).
 - Anthropic tool-use blocks are emitted at the end of a stream (in tool index order); text/thinking blocks stream incrementally.
-- The proxy binds to `127.0.0.1` by default and holds your Sybil cookie server-side; set `PROXY_API_KEY` before binding to `0.0.0.0`.
+- `acc.json` holds secrets: keep it gitignored and mode 600 (the proxy writes it that way). The web UI/API never returns full cookies.
 
 ## Tests
 
@@ -128,4 +157,4 @@ CORS is permissive (`*`) so browser-based OpenAI clients can call it directly.
 npm test
 ```
 
-`test/translate.test.js` covers SSE parsing and both protocol translations. `test/proxy.test.js` runs the real Fastify server against a mock Sybil session/hub (stream + non-stream, 401 refresh, 429 retry, error mapping, auth, limits). No Sybil credentials are needed for the tests.
+`test/translate.test.js` covers SSE parsing and both protocol translations. `test/proxy.test.js` runs the real Fastify server against a mock Sybil session/hub (stream + non-stream, 401 refresh, 429 retry, error mapping, auth, limits, account pool rotation/failover/cooldowns, accounts API + acc.json persistence). No Sybil credentials are needed for the tests.
